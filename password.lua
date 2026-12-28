@@ -22,17 +22,23 @@ local PRESS_ENTER = true  -- Fill presses Return after typing (Send Anyway never
 local BOUNDS = { 0.2, 0.15, 0.6, 0.5 }
 local FILL_KEY, SEND_ANYWAY_KEY = "alt+cmd+f", "alt+shift+cmd+f"
 local TERMINAL = "com.superlogical.terminal"
--- Picker panes carry this label, so they are recognized even after a config
--- reload (when the `pickers` table below starts empty again).
+-- Picker panes carry this label. It is how an open one is found, so that
+-- also works after a config reload and for pickers another client opened.
 local PICKER_LABEL = "rex-vault picker"
-
--- Picker panes opened by this config, to allow only one at a time.
-local pickers = {}
 
 local function describe(block, session)
   local info = rex.call("session.describe_block", { block_id = block, session_id = session })
   if type(info) ~= "table" then return nil end
   return type(info.block) == "table" and info.block or info
+end
+
+-- Whether a picker pane is open in any session. Several matches are reported
+-- as "ambiguous", so anything but "not_found" counts as open.
+local function picker_open()
+  local res, err = rex.call("target.resolve", { kinds = { "block" }, queries = { PICKER_LABEL } })
+  local r = type(res) == "table" and type(res.results) == "table" and res.results[1]
+  if not r then error("Can't check for an open password picker: " .. tostring(err), 0) end
+  return r.status ~= "not_found"
 end
 
 local function at_password_prompt(block)
@@ -57,11 +63,7 @@ local function open_picker(ctx, guarded)
   end
   if target.label == PICKER_LABEL then error("That pane is a password picker.", 0) end
 
-  -- One picker at a time: forget pickers that have closed, refuse if any is open.
-  for id in pairs(pickers) do
-    if describe(id, session) then error("A password picker is already open.", 0) end
-    pickers[id] = nil
-  end
+  if picker_open() then error("A password picker is already open.", 0) end
 
   -- Cheap early check; the helper checks again before and after Touch ID.
   if guarded and not at_password_prompt(block) then
@@ -79,7 +81,7 @@ local function open_picker(ctx, guarded)
   if not PRESS_ENTER then cmd[#cmd + 1] = "--no-enter" end
 
   -- Float the picker over the target pane's own tab, not just the active one.
-  local res, err = rex.session.new_layer{
+  local _, err = rex.session.new_layer{
     session_id = session,
     window_id = target.window_id,
     bounds = BOUNDS,
@@ -91,7 +93,6 @@ local function open_picker(ctx, guarded)
     },
   }
   if err ~= nil then error(err, 0) end
-  for _, id in ipairs((res and res.block_ids) or {}) do pickers[id] = true end
 end
 
 -- opts: vault (helper path), press_enter, bounds, fill_key, send_anyway_key,

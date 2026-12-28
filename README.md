@@ -27,8 +27,16 @@ This is an independent project, not affiliated with or endorsed by Superlogical.
   passwords are never typed into a picker pane, only one picker can be open at a
   time, and typing is aborted if the foreground program named in the header
   exits or changes before you pick (for example, `sudo` finishes or an `ssh`
-  session drops back to the local shell). Inside `herdr`, the foreground process
-  group at the focused pane's prompt must not change either.
+  session drops back to the local shell). Inside `herdr`, the same goes for
+  the focused pane and the programs in its foreground process group:
+  - Fill refuses if any of them exits or turns into another program. Only the
+    first program of a pipeline may finish (`curl ... | sudo tee`). While that
+    first program is still running, new programs may join, so a script that
+    reads a password itself and then starts another program that asks for one
+    isn't noticed.
+  - Send Anyway refuses any change at all. It can check this only when `herdr`
+    can be inspected; otherwise the picker header says `unknown herdr pane`, and
+    the password goes to whichever `herdr` pane has focus when you pick.
 - **Its own encrypted vault:** Create and edit the vault from a terminal with
   `rex-vault init`, `add`, `edit`, `delete`, `list` and `passwd`. Each of these
   asks for the master password. Filling uses Touch ID and never writes the
@@ -64,6 +72,17 @@ Optional test build (for local development only):
 # opens the picker with dummy entries. Never install it.
 swiftc -O -D REX_VAULT_TESTING rex-vault.swift -o build/rex-vault-test
 ```
+
+Run the tests (they build their own test helper and use a throwaway folder,
+never your vault):
+
+```sh
+sh tests/run-tests.sh
+```
+
+They cover the vault commands and, with stand-in `rex` and `herdr` programs, the
+checks on the target pane. Touch ID and filling into Rex panes need a person and
+are tested by hand.
 
 ### Rex Configuration
 
@@ -129,6 +148,8 @@ because they can't be typed reliably into a prompt.
 | --- | --- |
 | `rex-vault.swift` | Helper CLI: vault management (`init`, `add`, `edit`, `delete`, `list`, `passwd`), Touch ID setup (`enroll`, `unenroll`, `status`), and `pick`, which Rex runs to fill a password. |
 | `password.lua` | Rex actions and key bindings, loaded by `~/.config/rex/init.lua` with `dofile`. Accepts `setup{...}` options: `vault` (helper path), `press_enter`, `fill_key`, `send_anyway_key`, `bounds`. |
+| `tests/run-tests.sh`, `tests/vault_test.py` | Automated tests: build the test helper and drive `init`, `add`, `list`, `edit`, `delete`, `passwd` and `unenroll` through a terminal, including wrong and look-alike passwords, damaged vaults and two-terminal conflicts. |
+| `tests/target_test.py` | Automated tests (also run by `run-tests.sh`) for the checks on the target pane inside `herdr` and for finding `rex`, using stand-in `rex` and `herdr` programs. |
 | `tests/make-test-vault.swift` | Writes a throwaway vault for the test build, including an entry whose password contains a tab (which `add` refuses), to test that Fill refuses to type it. |
 | `~/.local/bin/rex-vault` | Installed helper binary. |
 | `~/Library/Application Support/rex-vault/passwords.vault` | The encrypted vault (`0600`, in a `0700` folder). |
@@ -145,12 +166,15 @@ because they can't be typed reliably into a prompt.
   memory-hard KDF such as Argon2id in a later format.
 - **Safe writes:** Prompts come first. The change is then applied by entry ID
   to the vault's current contents under an exclusive lock, written to an
-  owner-only temporary file, synced, and renamed over the vault. Edits from two
-  terminals therefore don't overwrite each other, and if the master password
-  was changed in another terminal in the meantime, nothing is written.
+  owner-only temporary file, synced, and renamed over the vault. Changes made
+  in two terminals at once are both kept. If `edit` or `delete` finds that its
+  entry was changed in another terminal since you chose it, or the master
+  password was changed meanwhile, nothing is written.
 - **Secret input:** Master and entry passwords are read from the terminal
   without echo (`readpassphrase`, terminal only), never from arguments or piped
-  input. No command prints a password.
+  input; commands refuse extra arguments. Confirmations compare the exact bytes
+  typed, so a look-alike Unicode form of the same text doesn't count as a
+  match. No command prints a password.
 - **Touch ID cryptography:** `enroll` creates a Secure Enclave P-256 key
   (`biometryCurrentSet`, `WhenUnlockedThisDeviceOnly`), derives a wrapping key
   via ephemeral ECDH and HKDF-SHA256, and seals the vault key with AES-GCM
@@ -164,11 +188,20 @@ because they can't be typed reliably into a prompt.
 - **Secret isolation:** Passwords are sent only to `rex block call write -` over
   stdin JSON—never in `argv`, never passed through `password.lua`, and never
   shown in the picker (which receives only labels and usernames).
-- **Trusted executable lookup:** `rex` and `herdr` are resolved from
-  fixed install locations first: the Rex Server bundle
+- **Trusted executable lookup:** `rex` and `herdr` are resolved from fixed
+  install locations first: the Rex Server bundle for `rex`
   (`~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS`),
-  `/opt/homebrew/bin`, and `/usr/local/bin`. After that, only absolute `PATH`
-  entries are searched; relative `PATH` entries are ignored.
+  and `/opt/homebrew/bin` and `/usr/local/bin` for `herdr`. After that come
+  `REX_BIN_DIR` (for `rex`; Rex sets it in its panes) and the absolute `PATH`
+  entries. Everywhere, the folder, the program and the folder it really lives in
+  must be owned by you or root and have no group or other write permission. The
+  one exception is the fixed locations, where the `admin` group may have write
+  access, as Homebrew sets up. Access control lists (ACLs) and parent folders
+  further up aren't checked.
+- **Local Rex server only:** `pick` refuses to run when `REX_SERVER` is
+  anything but a socket on this Mac (a `unix:///` address or an absolute path).
+  It can't tell when such a socket is itself forwarded to another machine, for
+  example with `ssh -L`, so don't point `REX_SERVER` at a forwarded socket.
 - **Process hardening:** Production builds run with the macOS hardened runtime
   (`-o runtime`), refuse debugger attachment (`PT_DENY_ATTACH`), and disable
   core dumps (`RLIMIT_CORE = 0`).

@@ -92,11 +92,19 @@ struct VaultFile {
     let box: AES.GCM.SealedBox
 }
 
-struct Entry: Codable {
+struct Entry: Codable, Equatable {
     let id: UUID
     var label: String
     var username: String
     var password: String
+
+    /// Byte-exact: Swift's String == treats Unicode look-alikes (NFC and NFD
+    /// forms) as equal, but a password is typed as its exact bytes.
+    static func == (a: Entry, b: Entry) -> Bool {
+        a.id == b.id && a.label.utf8.elementsEqual(b.label.utf8)
+            && a.username.utf8.elementsEqual(b.username.utf8)
+            && a.password.utf8.elementsEqual(b.password.utf8)
+    }
 }
 
 func makeOwnDir() throws {
@@ -383,16 +391,39 @@ func writeOwnerOnly(_ data: Data, to url: URL) throws {
 
 // MARK: - Helpers
 
-/// Fixed install locations first, then absolute PATH entries. A program
-/// planted early in PATH must not receive the password (rex) or vouch for a
-/// prompt (herdr); relative PATH entries are ignored entirely.
-func findExecutable(_ name: String, preferred: [String]) -> String? {
-    let path = (env["PATH"] ?? "").split(separator: ":").map(String.init).filter { $0.hasPrefix("/") }
-    for dir in preferred + path {
-        let candidate = (dir as NSString).appendingPathComponent(name)
-        var st = stat()
-        if stat(candidate, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, access(candidate, X_OK) == 0 {
-            return candidate
+/// Whether only root and we can change this file or directory. `adminGroupOK`
+/// also allows group write for the admin group (Homebrew's own folders are
+/// set up that way, and admins can become root anyway).
+func onlyWeCanWrite(_ path: String, type: mode_t, adminGroupOK: Bool) -> Bool {
+    var st = stat()
+    guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == type,
+          st.st_uid == 0 || st.st_uid == getuid(), (st.st_mode & S_IWOTH) == 0
+    else { return false }
+    return (st.st_mode & S_IWGRP) == 0 || (adminGroupOK && st.st_gid == 80)
+}
+
+/// Fixed install locations first, then absolute PATH entries (`extra` before
+/// PATH, same rules). A program planted by another user must not receive the
+/// password (rex) or vouch for a prompt (herdr): the folder searched, the
+/// program itself and the folder it really lives in (symlinks resolved) must
+/// be owned by root or us and not writable by others.
+func findExecutable(_ name: String, preferred: [String], extra: [String] = []) -> String? {
+    var fixed = preferred
+    #if REX_VAULT_TESTING
+    if let dir = env["REX_VAULT_TEST_BIN"] { fixed = [dir] }  // stand-in rex and herdr
+    #endif
+    let path = extra + (env["PATH"] ?? "").split(separator: ":").map(String.init)
+    let dirs = fixed.map { ($0, true) } + path.filter { $0.hasPrefix("/") }.map { ($0, false) }
+    for (dir, adminGroupOK) in dirs {
+        guard onlyWeCanWrite(dir, type: S_IFDIR, adminGroupOK: adminGroupOK),
+              let real = realpath((dir as NSString).appendingPathComponent(name), nil)
+        else { continue }
+        defer { free(real) }
+        let program = String(cString: real)
+        if onlyWeCanWrite(program, type: S_IFREG, adminGroupOK: adminGroupOK),
+           onlyWeCanWrite((program as NSString).deletingLastPathComponent, type: S_IFDIR, adminGroupOK: adminGroupOK),
+           access(program, X_OK) == 0 {
+            return program
         }
     }
     return nil
@@ -400,7 +431,23 @@ func findExecutable(_ name: String, preferred: [String]) -> String? {
 
 let brewDirs = ["/opt/homebrew/bin", "/usr/local/bin"]
 
+/// Rex takes a local socket as an absolute path or a unix:/// URL. Anything
+/// else names a host, or is malformed (Rex ignores unix://name and quietly
+/// uses the default server).
+func isSocketAddress(_ server: String) -> Bool {
+    server.hasPrefix("/") || (server.lowercased().hasPrefix("unix:///") && server.utf8.count > 8)
+}
+
 struct Run { let status: Int32; let stdout: Data }
+
+/// Children get our environment, except a REX_SERVER that isn't a local
+/// socket: `rex` must not send a password to a server named by host. (`pick`
+/// refuses such a REX_SERVER up front; this keeps other paths local too.)
+let childEnv: [String: String] = {
+    var e = env
+    if let s = e["REX_SERVER"], !isSocketAddress(s) { e.removeValue(forKey: "REX_SERVER") }  // incl. empty
+    return e
+}()
 
 /// The child currently running (rex, herdr, ps), so an abort can stop it.
 nonisolated(unsafe) var childPID: pid_t = 0
@@ -414,6 +461,7 @@ func run(_ exe: String, _ args: [String], stdinData: Data? = nil) throws -> Run 
     let p = Process()
     p.executableURL = URL(fileURLWithPath: exe)
     p.arguments = args
+    p.environment = childEnv
     let out = Pipe(), inp = Pipe()
     p.standardOutput = out
     p.standardError = FileHandle.nullDevice
@@ -681,7 +729,7 @@ func readNewMasterPassword() throws -> String {
         throw Failure("weak_password",
                       "Use at least \(minMasterPasswordLength) characters (a long passphrase is best). Nothing was changed.")
     }
-    guard try readSecret("Repeat the new master password: ") == password else {
+    guard try readSecret("Repeat the new master password: ").utf8.elementsEqual(password.utf8) else {
         throw Failure("no_match", "The passwords didn't match. Nothing was changed.")
     }
     return password
@@ -694,7 +742,7 @@ func readEntryPassword() throws -> String {
         throw Failure("control_chars",
                       "Rex can't type passwords with control characters (such as a tab). Nothing was saved.")
     }
-    guard try readSecret("Repeat the password: ") == password else {
+    guard try readSecret("Repeat the password: ").utf8.elementsEqual(password.utf8) else {
         throw Failure("no_match", "The passwords didn't match. Nothing was saved.")
     }
     return password
@@ -748,7 +796,7 @@ func cmdInit() throws {
     if hadWrapper { print("Removed an old Touch ID setup that belonged to a previous vault.") }
     print("Vault created.")
     if try confirm("Set up Touch ID for Rex now?", default: true) {
-        try writeWrapper(key, vaultSalt: salt)
+        try enrollLocked(key)
         print("Touch ID is set up.")
     } else {
         print("You can set it up later with: rex-vault enroll")
@@ -794,6 +842,9 @@ func cmdEdit() throws {
         guard let i = entries.firstIndex(where: { $0.id == old.id }) else {
             throw Failure("gone", "That entry was deleted in another terminal. Nothing was saved.")
         }
+        guard entries[i] == old else {
+            throw Failure("entry_changed", "That entry was changed in another terminal. Nothing was saved.")
+        }
         if !label.isEmpty { entries[i].label = label }
         if username == "-" { entries[i].username = "" } else if !username.isEmpty { entries[i].username = username }
         if let password { entries[i].password = password }
@@ -812,6 +863,9 @@ func cmdDelete() throws {
     try updateVault(key: vault.key) { entries in
         guard let i = entries.firstIndex(where: { $0.id == entry.id }) else {
             throw Failure("gone", "That entry was already deleted in another terminal.")
+        }
+        guard entries[i] == entry else {
+            throw Failure("entry_changed", "That entry was changed in another terminal. Nothing was deleted.")
         }
         entries.remove(at: i)
     }
@@ -846,22 +900,32 @@ func cmdPasswd() throws {
     if let wrapperNote { print(wrapperNote) }
 }
 
+/// Writes the Touch ID wrapper for `key` under the exclusive lock, after
+/// checking that `key` still opens the vault (the master password may have
+/// changed in another terminal meanwhile).
+func enrollLocked(_ key: SymmetricKey) throws {
+    try withVaultLock(exclusive: true) {
+        let file = try readVaultUnlocked()
+        guard try openVault(file, key: key) != nil else {
+            throw Failure("changed", "The master password was changed in another terminal. Nothing was changed.")
+        }
+        try writeWrapper(key, vaultSalt: file.salt)
+    }
+}
+
 func cmdEnroll() throws {
     try requireTTY("enroll")
     let vault = try unlock()
-    try withVaultLock(exclusive: true) {
-        // The master password may have changed in another terminal meanwhile.
-        let file = try readVaultUnlocked()
-        guard try openVault(file, key: vault.key) != nil else {
-            throw Failure("changed", "The master password was changed in another terminal. Nothing was changed.")
-        }
-        try writeWrapper(vault.key, vaultSalt: file.salt)
-    }
+    try enrollLocked(vault.key)
     print("Done. Touch ID is set up for Rex (\(wrapperURL.path)).")
 }
 
 func cmdUnenroll() throws {
-    if unlink(wrapperURL.path) != 0 && errno != ENOENT { throw posix("remove wrapper") }
+    if FileManager.default.fileExists(atPath: ownDir.path) {
+        try withVaultLock(exclusive: true) {
+            if unlink(wrapperURL.path) != 0 && errno != ENOENT { throw posix("remove wrapper") }
+        }
+    }
     print("Touch ID setup for Rex removed.")
 }
 
@@ -901,7 +965,9 @@ func rexPath() throws -> String {
     let bundled = appSupport
         .appendingPathComponent("com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS")
         .path
-    guard let p = findExecutable("rex", preferred: [bundled]) else {
+    // Not the Homebrew folders: its `rex` formula is an unrelated program.
+    // REX_BIN_DIR is set by Rex in its panes.
+    guard let p = findExecutable("rex", preferred: [bundled], extra: [env["REX_BIN_DIR"] ?? ""]) else {
         throw Failure("no_rex", "Can't find the rex command.")
     }
     return p
@@ -916,14 +982,18 @@ func rexPath() throws -> String {
 /// The first check's result is pinned: the second check (right before
 /// typing) must see the same program the picker header named.
 struct TargetState {
-    /// The Rex pane's foreground process (e.g. sudo, ssh, herdr).
+    /// The Rex pane's foreground process (e.g. sudo, ssh, herdr): its PID and
+    /// name. Both are pinned: a program can exec another and keep its PID.
     var fgPID: Int32
+    var fgName: String
     /// For herdr panes: the pane, its shell and tty, and the tty's foreground
     /// process group (the program at the inner prompt).
     var herdrPane: String? = nil
     var herdrShellPID: Int32? = nil
     var herdrTTY: String? = nil
     var herdrPGID: Int32? = nil
+    /// The programs in that process group (PID -> command), pinned too.
+    var herdrMembers: [Int32: String] = [:]
     /// The program reading the keys (e.g. "sudo"), for the picker header.
     var reader: String
     var atPrompt: Bool
@@ -931,6 +1001,7 @@ struct TargetState {
 
 let pickerPrograms: Set<String> = ["rex-vault", "rex-vault-test"]
 let pickerLabel = "rex-vault picker"  // must match PICKER_LABEL in password.lua
+let pickerTarget = Failure("picker_target", "That pane is a password picker; nothing was typed.")
 
 func rexForeground(_ rex: String, _ o: PickOptions) throws -> [String: Any] {
     guard let r = try? run(rex, ["block", "call", "-s", o.session, "-b", o.block, "process"]), r.status == 0,
@@ -947,7 +1018,6 @@ func checkTarget(_ rex: String, _ o: PickOptions, pinned: TargetState?) throws -
     // Typing into a picker's query field would show the password in plain text.
     // Picker panes carry this label (set by password.lua); Rex reports their
     // foreground program as `login`, so the label is the reliable signal.
-    let pickerTarget = Failure("picker_target", "That pane is a password picker; nothing was typed.")
     guard let args = try? JSONSerialization.data(withJSONObject: ["block_id": o.block, "session_id": o.session]),
           let argsJSON = String(data: args, encoding: .utf8),
           let d = try? run(rex, ["api", "call", "-s", o.session, "session.describe_block", argsJSON]), d.status == 0,
@@ -965,17 +1035,33 @@ func checkTarget(_ rex: String, _ o: PickOptions, pinned: TargetState?) throws -
     // The keys must go to the program the picker header named. If it exited
     // meanwhile (sudo finished, an ssh session dropped back to the local
     // shell), refuse, in Send Anyway too.
-    if let pinned, pinned.fgPID != fgPID {
+    if let pinned, pinned.fgPID != fgPID || pinned.fgName != name {
         throw Failure("target_changed",
             "The program in that pane changed while you were choosing; nothing was typed.")
     }
     // Send Anyway skips every prompt check by design (that is its job for
-    // panes that can't be checked); only the refusals above apply.
+    // panes that can't be checked). Inside herdr it still pins the inner pane
+    // and program if the first check can see them; if not, only the refusals
+    // above apply, and the picker header says so.
     if !o.guarded {
-        return TargetState(fgPID: fgPID, reader: name, atPrompt: false)
+        if name == "herdr" {
+            if let pinned {
+                if pinned.herdrPane != nil {
+                    return try checkHerdr(fgPID: fgPID, fgName: name, pinned: pinned, guarded: false)
+                }
+            } else {
+                do {
+                    return try checkHerdr(fgPID: fgPID, fgName: name, pinned: nil, guarded: false)
+                } catch let f as Failure where ["picker_target", "herdr_scrolled"].contains(f.code) {
+                    throw f  // herdr could be inspected, and the keys must not go there
+                } catch {}
+            }
+            return TargetState(fgPID: fgPID, fgName: name, reader: "unknown herdr pane", atPrompt: false)
+        }
+        return TargetState(fgPID: fgPID, fgName: name, reader: name, atPrompt: false)
     }
     if name == "herdr" {
-        return try checkHerdr(fgPID: fgPID, pinned: pinned)
+        return try checkHerdr(fgPID: fgPID, fgName: name, pinned: pinned, guarded: true)
     }
     if pinned?.herdrPane != nil {
         throw Failure("target_changed", "The pane changed while you were choosing; nothing was typed.")
@@ -985,19 +1071,36 @@ func checkTarget(_ rex: String, _ o: PickOptions, pinned: TargetState?) throws -
           let m = (try? JSONSerialization.jsonObject(with: r.stdout)) as? [String: Any]
     else { throw Failure("mode_failed", "Couldn't read the pane's input mode, so nothing was typed.") }
     let atPrompt = (m["canonical"] as? Bool) == true && (m["echo"] as? Bool) == false
-    return TargetState(fgPID: fgPID, reader: name, atPrompt: atPrompt)
+    return TargetState(fgPID: fgPID, fgName: name, reader: name, atPrompt: atPrompt)
+}
+
+/// Whether the foreground group still holds the programs the first check saw.
+/// We can't tell which of them reads the keys, so for Send Anyway, which has
+/// no prompt check to fall back on, nothing may change. For Fill, only the
+/// group's leader may exit, as `curl` does in `curl ... | sudo tee` while sudo
+/// still waits; new programs may join only while the leader is running. A
+/// program that kept its PID must still be the same program (no exec).
+func sameHerdrPrograms(leader: Int32, before: [Int32: String], now: [Int32: String], guarded: Bool) -> Bool {
+    if now == before { return true }
+    guard guarded, !now.isEmpty,
+          before.allSatisfy({ now[$0.key] == $0.value || ($0.key == leader && now[leader] == nil) })
+    else { return false }
+    return now[leader] != nil || now.keys.allSatisfy { before[$0] != nil }
 }
 
 /// herdr hides the inner prompt from Rex. Keys written to the Rex pane go
-/// to herdr's focused pane, so check that pane's tty directly.
-func checkHerdr(fgPID: Int32, pinned: TargetState?) throws -> TargetState {
+/// to herdr's focused pane, so check that pane's tty directly. `guarded` is
+/// false for Send Anyway, which only needs the pane and program pinned.
+func checkHerdr(fgPID: Int32, fgName: String, pinned: TargetState?, guarded: Bool) throws -> TargetState {
     let failed = Failure("mode_failed",
         "Couldn't read the focused herdr pane's input mode, so nothing was typed.")
     // Only a plain `herdr` (default local session) is understood: with
     // --session/--remote the herdr CLI below would describe another session.
-    guard let args = try? run("/bin/ps", ["-o", "args=", "-p", String(fgPID)]), args.status == 0,
-          String(decoding: args.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "herdr"
-    else {
+    // (Started by its path is fine; a path with a space is refused.)
+    guard let args = try? run("/bin/ps", ["-o", "args=", "-p", String(fgPID)]), args.status == 0
+    else { throw failed }
+    let argv = String(decoding: args.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !argv.contains(where: \.isWhitespace), (argv as NSString).lastPathComponent == "herdr" else {
         throw Failure("herdr_unsupported",
             "This herdr was started with options (e.g. --session or --remote) that Fill can't check.\n" +
             "Nothing was typed. Use Password: Send Anyway if you're sure.")
@@ -1070,13 +1173,33 @@ func checkHerdr(fgPID: Int32, pinned: TargetState?) throws -> TargetState {
         throw Failure("target_changed",
             "The program at the herdr pane's prompt changed while you were choosing; nothing was typed.")
     }
-    var reader = "?"
-    if let c = try? run("/bin/ps", ["-o", "comm=", "-p", String(pgid)]), c.status == 0 {
-        let comm = String(decoding: c.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        if !comm.isEmpty { reader = (comm as NSString).lastPathComponent }
+    // Every live program in that group: any of them may be the one reading.
+    guard let l = try? run("/bin/ps", ["-t", tty, "-o", "pid=,pgid=,stat=,comm="]), l.status == 0
+    else { throw failed }
+    var members: [Int32: String] = [:]
+    for line in String(decoding: l.stdout, as: UTF8.self).split(separator: "\n") {
+        let f = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
+        guard f.count == 4, let pid = Int32(f[0]), Int32(f[1]) == pgid, !f[2].hasPrefix("Z") else { continue }
+        members[pid] = f[3].trimmingCharacters(in: .whitespaces)
     }
-    return TargetState(fgPID: fgPID, herdrPane: paneID, herdrShellPID: shellPID, herdrTTY: tty,
-                       herdrPGID: pgid, reader: "\(reader) (herdr pane \(paneID))", atPrompt: atPrompt)
+    guard !members.isEmpty else { throw failed }
+    if members.values.contains(where: { pickerPrograms.contains(($0 as NSString).lastPathComponent) }) {
+        throw pickerTarget  // e.g. `rex-vault edit`, whose search field shows what is typed
+    }
+    if let pinned, !sameHerdrPrograms(leader: pgid, before: pinned.herdrMembers, now: members, guarded: guarded) {
+        throw Failure("target_changed",
+            "The program at the herdr pane's prompt changed while you were choosing; nothing was typed.")
+    }
+    // Name them all in the header ("curl, sudo"), the group's leader first.
+    var names: [String] = []
+    for (_, comm) in members.sorted(by: { ($0.key == pgid ? 0 : 1, $0.key) < ($1.key == pgid ? 0 : 1, $1.key) }) {
+        let name = (comm as NSString).lastPathComponent
+        if !names.contains(name) { names.append(name) }
+    }
+    let reader = names.prefix(4).joined(separator: ", ") + (names.count > 4 ? ", …" : "")
+    return TargetState(fgPID: fgPID, fgName: fgName, herdrPane: paneID, herdrShellPID: shellPID, herdrTTY: tty,
+                       herdrPGID: pgid, herdrMembers: members, reader: "\(reader) (herdr pane \(paneID))",
+                       atPrompt: atPrompt)
 }
 
 /// Show `message` and wait for a key so the floating pane doesn't vanish
@@ -1117,7 +1240,10 @@ func cmdPick(_ args: [String]) throws {
     installPickAbortHandler()
     alarm(pickIdleSeconds)
     let o = try parsePick(args)
-    pickTarget = o
+    if let s = env["REX_SERVER"], !s.isEmpty, !isSocketAddress(s) {
+        throw Failure("remote_server", "Fill only works with a local Rex server; nothing was typed.")
+    }
+    pickTarget = o  // only now: refocusing would otherwise run rex for a server we refused
     let rex = try rexPath()
     let notAtPrompt = Failure("not_at_prompt",
         "That pane isn't at a password prompt, so nothing was typed.\n" +
@@ -1224,6 +1350,12 @@ if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "ptrace") {  // RTLD
 #endif
 
 let args = Array(CommandLine.arguments.dropFirst())
+let noArgCommands: Set<String> = ["init", "add", "edit", "delete", "list", "passwd", "enroll", "unenroll", "status"]
+if let cmd = args.first, noArgCommands.contains(cmd), args.count > 1 {
+    FileHandle.standardError.write(Data(
+        "rex-vault \(cmd) takes no arguments; it asks for everything it needs.\nNever put a password on the command line.\n".utf8))
+    exit(64)
+}
 do {
     switch args.first {
     case "init": try cmdInit()
@@ -1243,6 +1375,21 @@ do {
                                 header: ["Typing into: test", "Enter: fill   Esc: cancel"])
         print("ui-test: picked \(r.map(String.init) ?? "nothing")")
         debugLog("ui-test: picked \(r.map(String.init) ?? "nothing")")
+    #endif
+    #if REX_VAULT_TESTING
+    case "check-test":  // pick's two target checks, without the vault or typing
+        let o = try parsePick(Array(args.dropFirst()))
+        let rex = try rexPath()
+        let first = try checkTarget(rex, o, pinned: nil)
+        print("first: \(first.reader) prompt=\(first.atPrompt)")
+        fflush(stdout)  // the test waits for this line
+        _ = readLine()
+        let second = try checkTarget(rex, o, pinned: first)
+        print("second: \(second.reader) prompt=\(second.atPrompt)")
+    case "lookup-test":  // where rex and herdr would be run from, and whether REX_SERVER is local
+        print("rex: \((try? rexPath()) ?? "not found")")
+        print("herdr: \(findExecutable("herdr", preferred: brewDirs) ?? "not found")")
+        print("local: \(isSocketAddress(env["REX_SERVER"] ?? ""))")
     #endif
     case "pick":
         try cmdPick(Array(args.dropFirst()))
